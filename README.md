@@ -347,6 +347,7 @@ gh release download v0.3.0 -R aakara-dev/rtask -p '*.sha256' -D /tmp/rtask-sums
 cat /tmp/rtask-sums/*.sha256
 ```
 
-Update `version` and the four `sha256` values in `Formula/rtask.rb` in
+Update the version in the four `url`s and their four `sha256` values in
+`Formula/rtask.rb` in
 [aakara-dev/homebrew-tap](https://github.com/aakara-dev/homebrew-tap), push,
 then `brew upgrade rtask`.
