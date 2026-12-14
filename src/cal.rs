@@ -226,6 +226,9 @@ fn libc_local(ts: i64) -> (i64, i64, i64) {
     static TZ: Once = Once::new();
     // localtime_r is not required to read TZ itself; tzset does, once.
     TZ.call_once(|| unsafe { tzset() });
+    // The libc crate marks time_t deprecated on musl because it changes to
+    // 64-bit on 32-bit targets; every target we build is 64-bit already.
+    #[allow(deprecated)]
     let t = ts as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
