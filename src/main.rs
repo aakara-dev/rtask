@@ -1,14 +1,44 @@
 mod app;
+mod cal;
 mod db;
 mod ui;
 
-use std::io::IsTerminal;
+use std::cell::RefCell;
+use std::io::{IsTerminal, Write as _};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::db::{Changes, Db, Filter, Reverted, Task, parse_quick_add, undo_summary};
 use crate::ui::{icon, mocha};
+
+// CLI output is collected and written once at exit: Rust's stdout flushes
+// every line, which made a 300-row table cost ~300 write calls (~0.5ms).
+thread_local! {
+    static OUT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+macro_rules! outln {
+    () => {
+        OUT.with_borrow_mut(|o| o.push('\n'))
+    };
+    // Format first, outside the closure, so `?` in the arguments works.
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        OUT.with_borrow_mut(|o| {
+            o.push_str(&line);
+            o.push('\n');
+        })
+    }};
+}
+
+/// Writes buffered output. A closed pipe (`rtask list | head`) is not an error.
+fn flush_out() {
+    let s = OUT.take();
+    if !s.is_empty() {
+        let _ = std::io::stdout().lock().write_all(s.as_bytes());
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -100,6 +130,13 @@ enum Shell {
 }
 
 fn main() -> Result<()> {
+    // Flush even on error, so `del 1 999` still reports deleting 1.
+    let res = run();
+    flush_out();
+    res
+}
+
+fn run() -> Result<()> {
     let Some(cmd) = Cli::parse().command else {
         return tui();
     };
@@ -134,7 +171,7 @@ fn main() -> Result<()> {
                 note.as_deref().unwrap_or(""),
                 due.as_deref(),
             )?;
-            println!(
+            outln!(
                 "{} {}",
                 p.paint(mocha::GREEN, "added"),
                 p.task(&db.require(id)?)
@@ -146,9 +183,9 @@ fn main() -> Result<()> {
                 project: project.as_deref(),
             })?;
             if json {
-                println!("{}", json_array(&tasks));
+                outln!("{}", json_array(&tasks));
             } else if tasks.is_empty() {
-                println!("{}", p.paint(mocha::OVERLAY0, "No tasks."));
+                outln!("{}", p.paint(mocha::OVERLAY0, "No tasks."));
             } else {
                 p.table(&tasks);
             }
@@ -167,7 +204,7 @@ fn main() -> Result<()> {
                 } else {
                     (same, mocha::OVERLAY1)
                 };
-                println!("{} {}", p.paint(color, msg), p.task(&db.require(id)?));
+                outln!("{} {}", p.paint(color, msg), p.task(&db.require(id)?));
             }
         }
         Cmd::Show { ids, json } => {
@@ -176,11 +213,11 @@ fn main() -> Result<()> {
                 .map(|id| db.require(id))
                 .collect::<Result<Vec<_>>>()?;
             if json {
-                println!("{}", json_array(&tasks));
+                outln!("{}", json_array(&tasks));
             }
             for (i, t) in tasks.iter().enumerate().filter(|_| !json) {
                 if i > 0 {
-                    println!();
+                    outln!();
                 }
                 p.show(t);
             }
@@ -188,17 +225,17 @@ fn main() -> Result<()> {
         Cmd::Undo => {
             let reverted = db.undo()?;
             if reverted.is_empty() {
-                println!("{}", p.paint(mocha::OVERLAY0, &undo_summary(&reverted)));
+                outln!("{}", p.paint(mocha::OVERLAY0, &undo_summary(&reverted)));
             }
             for r in reverted {
                 match r {
-                    Reverted::Restored(id) => println!(
+                    Reverted::Restored(id) => outln!(
                         "{} {}",
                         p.paint(mocha::BLUE, "restored"),
                         p.task(&db.require(id)?)
                     ),
                     Reverted::Removed(id) => {
-                        println!("{} #{id}", p.paint(mocha::RED, "removed"))
+                        outln!("{} #{id}", p.paint(mocha::RED, "removed"))
                     }
                 }
             }
@@ -206,7 +243,7 @@ fn main() -> Result<()> {
         Cmd::Del { ids } => {
             for id in ids {
                 let t = db.delete(id)?;
-                println!("{} {}", p.paint(mocha::RED, "deleted"), p.task(&t));
+                outln!("{} {}", p.paint(mocha::RED, "deleted"), p.task(&t));
             }
         }
         Cmd::Mod {
@@ -226,7 +263,7 @@ fn main() -> Result<()> {
                 bail!("nothing to change: pass --title, -p/--project, -P/--priority or -d/--due");
             }
             db.update(id, &changes)?;
-            println!(
+            outln!(
                 "{} {}",
                 p.paint(mocha::BLUE, "updated"),
                 p.task(&db.require(id)?)
@@ -239,7 +276,7 @@ fn main() -> Result<()> {
             } else {
                 "note unchanged"
             };
-            println!(
+            outln!(
                 "{} {}",
                 p.paint(mocha::GREEN, msg),
                 p.task(&db.require(id)?)
@@ -332,7 +369,7 @@ impl Painter {
         }
 
         let h = mocha::OVERLAY1;
-        println!(
+        outln!(
             // Row layout: id, sp, status, sp, prio, sp, title, sp, note, 2sp, project...
             "{}     {}    {}  {}  {}  {}",
             self.cell(h, &format!("{:>id_w$}", "ID"), id_w, false),
@@ -355,7 +392,7 @@ impl Painter {
                 self.paint(mocha::BLUE, icon::NOTE)
             };
             let title_color = if t.done { mocha::OVERLAY0 } else { mocha::TEXT };
-            println!(
+            outln!(
                 "{} {} {} {} {}  {}  {}  {}  {}",
                 self.cell(mocha::OVERLAY0, &format!("{:>id_w$}", t.id), id_w, false),
                 self.paint(sc, status),
@@ -367,17 +404,17 @@ impl Painter {
                 note,
                 self.cell(mocha::TEAL, &t.project, proj_w, false),
                 self.cell(due_color, &due_text, due_w, false),
-                self.cell(mocha::SUBTEXT0, &t.created_local, TS, false),
-                self.paint(mocha::SUBTEXT0, &t.updated_local),
+                self.cell(mocha::SUBTEXT0, &t.created_local(), TS, false),
+                self.paint(mocha::SUBTEXT0, &t.updated_local()),
             );
         }
     }
 
     /// Task line, then priority / timestamps, then the raw Markdown notes.
     fn show(&self, t: &Task) {
-        println!("{}", self.task(t));
+        outln!("{}", self.task(t));
         let dim = |s: &str| self.paint(mocha::OVERLAY1, s);
-        println!(
+        outln!(
             "  {} {}   {} {}   {} {}",
             dim("priority"),
             self.paint(
@@ -385,17 +422,17 @@ impl Painter {
                 ui::priority_name(t.priority)
             ),
             dim("created"),
-            self.paint(mocha::SUBTEXT0, &t.created_local),
+            self.paint(mocha::SUBTEXT0, &t.created_local()),
             dim("modified"),
-            self.paint(mocha::SUBTEXT0, &t.updated_local),
+            self.paint(mocha::SUBTEXT0, &t.updated_local()),
         );
         if let Some(d) = &t.due {
-            println!("  {} {}", dim("due"), self.paint(mocha::PEACH, d));
+            outln!("  {} {}", dim("due"), self.paint(mocha::PEACH, d));
         }
         if !t.notes.is_empty() {
-            println!();
+            outln!();
             for line in t.notes.lines() {
-                println!("  {line}");
+                outln!("  {line}");
             }
         }
     }
@@ -453,7 +490,7 @@ fn json_array(tasks: &[Task]) -> String {
 
 fn task_json(t: &Task) -> String {
     let opt_str = |o: &Option<String>| o.as_deref().map_or("null".into(), json_str);
-    let utc = |s: &str| json_str(&format!("{}Z", s.replacen(' ', "T", 1)));
+    let utc = |ts: i64| json_str(&cal::fmt_utc(ts));
     format!(
         r#"{{"id":{},"title":{},"project":{},"priority":{},"done":{},"due":{},"due_in":{},"notes":{},"created_at":{},"updated_at":{}}}"#,
         t.id,
@@ -464,8 +501,8 @@ fn task_json(t: &Task) -> String {
         opt_str(&t.due),
         t.due_in.map_or("null".into(), |n| n.to_string()),
         json_str(&t.notes),
-        utc(&t.created_at),
-        utc(&t.updated_at),
+        utc(t.created_at),
+        utc(t.updated_at),
     )
 }
 
@@ -513,7 +550,7 @@ mod tests {
     #[test]
     fn json_escapes_and_shapes() {
         assert_eq!(json_str("a\"b\\c\nd\u{1}é"), r#""a\"b\\c\nd\u0001é""#);
-        let db = Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let db = db::test_db();
         let id = db
             .add("t \"q\"", "work", 1, "line1\nline2", Some("2030-01-02"))
             .unwrap();

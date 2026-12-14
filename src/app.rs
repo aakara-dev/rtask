@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn tui_undo_reverts_one_action_at_a_time() {
-        let db = Db::open_at(Path::new(":memory:")).unwrap();
+        let db = crate::db::test_db();
         let mut app = App::new(db).unwrap();
         let typed = |app: &mut App, text: &str| {
             app.db.end_batch(); // what on_key does per keypress
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn project_picker_filters_list() {
-        let db = Db::open_at(Path::new(":memory:")).unwrap();
+        let db = crate::db::test_db();
         db.add("a", "work", 2, "", None).unwrap();
         db.add("b", "work", 2, "", None).unwrap();
         db.add("c", "inbox", 2, "", None).unwrap();

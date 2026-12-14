@@ -1,7 +1,8 @@
 # rtask
 
-Local terminal task list with Markdown notes. One Rust binary and one SQLite
-file: no daemon, no account, no network. Run with no arguments to open the TUI;
+Local terminal task list with Markdown notes. One Rust binary and one plain
+text file: no daemon, no database, no account, no network. A command takes
+about 2 ms, most of which is the OS starting the process. Run with no arguments to open the TUI;
 subcommands work from scripts and the shell.
 
 ```text
@@ -9,7 +10,8 @@ $ rtask add Fix deploy '#work' '!1' @fri
 added 1 󰄱  Fix deploy  #work   in 4d
 ```
 
-- Data: `~/.local/share/rtask/tasks.db` (the same path on macOS and Linux)
+- Data: `~/.local/share/rtask/` (the same path on macOS and Linux); see
+  [Storage](#storage)
 - Notes open in `$EDITOR` (falls back to `nvim`, then `vi`)
 - Icons need a [Nerd Font](https://www.nerdfonts.com/) in your terminal
 - Colour is turned off when output is piped or `NO_COLOR` is set
@@ -23,12 +25,12 @@ added 1 󰄱  Fix deploy  #work   in 4d
 | Need | Why | Check |
 |---|---|---|
 | Rust 1.85+ (edition 2024) | builds the binary | `rustc --version` |
-| A C compiler | SQLite is compiled in (`rusqlite` `bundled`) | `cc --version` |
+| A C toolchain | Rust links with the system linker | `cc --version` |
 | A Nerd Font | status and priority icons | glyphs render, not boxes |
 
 ```bash
 # macOS
-xcode-select --install                 # C compiler
+xcode-select --install                 # linker
 brew install rust                      # or: curl https://sh.rustup.rs -sSf | sh
 
 # Debian / Ubuntu
@@ -68,16 +70,22 @@ This adds:
 
 ### 4. Bring your tasks along (optional)
 
-The database is one file. If rtask was killed mid-run a write-ahead log
-(`tasks.db-wal`) may be left next to it; fold it in before copying:
+Copy the data folder. `tasks.tsv` holds the tasks; `undo.log` is the undo
+history (optional):
 
 ```bash
-# on the old machine, with rtask closed
-sqlite3 ~/.local/share/rtask/tasks.db 'PRAGMA wal_checkpoint(TRUNCATE);'
-scp ~/.local/share/rtask/tasks.db newhost:~/.local/share/rtask/
+ssh newhost 'mkdir -p ~/.local/share/rtask'
+scp ~/.local/share/rtask/{tasks.tsv,undo.log} newhost:~/.local/share/rtask/
 ```
 
-The same command is a safe way to back up: checkpoint, then copy `tasks.db`.
+Copying `tasks.tsv` is also a complete backup, safe to do while rtask is open
+(every save replaces the file in one step, so a copy is never half-written).
+
+**Coming from an older SQLite version of rtask?** Nothing to do. On first run,
+if `tasks.db` exists and `tasks.tsv` doesn't, rtask imports every task through
+the `sqlite3` command-line tool (preinstalled on macOS; `apt install sqlite3`
+on Debian/Ubuntu) and prints how many it imported. Undo history isn't carried
+over. `tasks.db` is left untouched; delete it once you're happy.
 
 ---
 
@@ -244,25 +252,66 @@ tu() { command rtask undo; }
 
 ---
 
+## Storage
+
+```text
+~/.local/share/rtask/
+  tasks.tsv   all tasks: a header line, then one task per line
+  undo.log    previous states of changed tasks, newest last (last ~200 steps)
+  lock        empty; held while a change is written, so the TUI and the CLI
+              can run at once
+```
+
+`tasks.tsv` is plain text, so `grep`, `diff` and git work on it. Each line
+holds these fields, separated by tabs:
+
+```text
+id  done(0/1)  priority  created  updated  due(YYYY-MM-DD or empty)  project  title  notes
+```
+
+`created` and `updated` are Unix timestamps (UTC). Inside text fields, tabs,
+newlines and backslashes are written as `\t`, `\n` and `\\`. If you edit
+the file by hand, close the TUI first and keep the header line; to undo a bad
+hand edit, restore your copy, since `rtask undo` only covers rtask's own
+changes.
+
+Each change is written to a temporary file, flushed to disk with `fsync`, then
+renamed over `tasks.tsv`. A crash leaves either the old file or the new one,
+never a mix. That is the same durability SQLite gave with its default
+settings.
+
+---
+
 ## Developing
 
 ```text
 src/main.rs   CLI (clap), table output, zsh integration
 src/app.rs    TUI state and key handling
 src/ui.rs     TUI rendering (ratatui), colours, Markdown preview
-src/db.rs     SQLite schema, migrations, undo log, due-date parsing
+src/db.rs     storage (tasks.tsv, undo.log, locking), due-date parsing, SQLite import
+src/cal.rs    dates and local time without a date crate; reads the zone file
 ```
 
 ```bash
 cargo run                       # TUI against your real database
-cargo test                      # unit + render tests (in-memory SQLite)
+cargo test                      # unit + render tests (temporary data dirs)
+TZ=America/New_York cargo test matches_libc   # check local time for a zone
 cargo clippy --all-targets
 cargo build --release           # optimized, LTO, stripped
 ```
 
-Schema changes go in `Db::migrate` in `src/db.rs`. Add a step for
-`SCHEMA_VERSION + 1` and bump the constant. Migrations only run forward and
-are keyed on `PRAGMA user_version`, so existing databases upgrade on next open.
+Any change to the line layout (`Task::encode` / `Task::decode` in
+`src/db.rs`) must bump the header (`FORMAT`, now `rtask-tasks 1`) and keep
+reading the previous version. An older binary then refuses the file instead
+of misreading it. Notes are the last field, so an appended field would
+otherwise end up inside them.
+
+Benchmark with [hyperfine](https://github.com/sharkdp/hyperfine) against a
+throwaway copy:
+
+```bash
+HOME=/tmp/rt hyperfine -N --warmup 10 'rtask list' 'rtask list --json' 'rtask mod 1 -P 2'
+```
 
 To try changes without touching your tasks, point `HOME` somewhere else:
 

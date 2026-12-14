@@ -290,11 +290,11 @@ fn details(t: &Task) -> Vec<Line<'static>> {
         ]),
         Line::from(vec![
             label(icon::CLOCK, "Created", OVERLAY1),
-            Span::styled(t.created_local.clone(), fg(SUBTEXT0)),
+            Span::styled(t.created_local(), fg(SUBTEXT0)),
         ]),
         Line::from(vec![
             label(icon::PENCIL, "Modified", OVERLAY1),
-            Span::styled(t.updated_local.clone(), fg(SUBTEXT0)),
+            Span::styled(t.updated_local(), fg(SUBTEXT0)),
         ]),
         Line::from(due),
     ]
@@ -743,9 +743,8 @@ mod tests {
 
     #[test]
     fn renders_every_mode_at_any_size() {
-        use crate::db::Db;
         use ratatui::{Terminal, backend::TestBackend};
-        let db = Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let db = crate::db::test_db();
         db.add(
             "Fix deploy",
             "work",
