@@ -696,7 +696,7 @@ const HELP: &[(&str, &str)] = &[
     ("Space / Enter", "toggle done"),
     ("dd / x", "delete (confirm y/n)"),
     ("1  2  3", "set priority high / med / low"),
-    ("u", "undo delete or toggle"),
+    ("u", "undo last change (CLI too)"),
     ("e / i", "edit note in $EDITOR"),
     ("/", "search title, project, notes"),
     ("Esc", "clear search"),

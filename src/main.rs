@@ -7,7 +7,7 @@ use std::io::IsTerminal;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::db::{Changes, Db, Filter, Task, parse_quick_add};
+use crate::db::{Changes, Db, Filter, Reverted, Task, parse_quick_add, undo_summary};
 use crate::ui::{icon, mocha};
 
 #[derive(Parser)]
@@ -44,9 +44,18 @@ enum Cmd {
         all: bool,
         #[arg(short, long)]
         project: Option<String>,
+        /// Print a JSON array instead of the table.
+        #[arg(long)]
+        json: bool,
     },
-    /// Toggle completion of one or more tasks.
+    /// Mark one or more tasks done (already-done tasks are left alone).
     Done {
+        #[arg(required = true)]
+        ids: Vec<i64>,
+    },
+    /// Mark one or more done tasks as not done.
+    #[command(alias = "undone")]
+    Reopen {
         #[arg(required = true)]
         ids: Vec<i64>,
     },
@@ -54,7 +63,12 @@ enum Cmd {
     Show {
         #[arg(required = true)]
         ids: Vec<i64>,
+        /// Print a JSON array instead.
+        #[arg(long)]
+        json: bool,
     },
+    /// Revert the last change: one CLI command or one TUI action. Repeatable.
+    Undo,
     /// Delete one or more tasks.
     #[command(alias = "rm")]
     Del {
@@ -126,34 +140,67 @@ fn main() -> Result<()> {
                 p.task(&db.require(id)?)
             );
         }
-        Cmd::List { all, project } => {
+        Cmd::List { all, project, json } => {
             let tasks = db.list(&Filter {
                 include_done: all,
                 project: project.as_deref(),
             })?;
-            if tasks.is_empty() {
+            if json {
+                println!("{}", json_array(&tasks));
+            } else if tasks.is_empty() {
                 println!("{}", p.paint(mocha::OVERLAY0, "No tasks."));
             } else {
                 p.table(&tasks);
             }
         }
-        Cmd::Done { ids } => {
-            for id in ids {
-                let done = db.toggle_done(id)?;
-                let verb = if done { "completed" } else { "reopened" };
-                println!(
-                    "{} {}",
-                    p.paint(mocha::GREEN, verb),
-                    p.task(&db.require(id)?)
-                );
+        Cmd::Done { ref ids } | Cmd::Reopen { ref ids } => {
+            let done = matches!(cmd, Cmd::Done { .. });
+            let (verb, same) = if done {
+                ("completed", "already done")
+            } else {
+                ("reopened", "not done")
+            };
+            for &id in ids {
+                let changed = db.set_done(id, done)?;
+                let (msg, color) = if changed {
+                    (verb, mocha::GREEN)
+                } else {
+                    (same, mocha::OVERLAY1)
+                };
+                println!("{} {}", p.paint(color, msg), p.task(&db.require(id)?));
             }
         }
-        Cmd::Show { ids } => {
-            for (i, id) in ids.into_iter().enumerate() {
+        Cmd::Show { ids, json } => {
+            let tasks = ids
+                .into_iter()
+                .map(|id| db.require(id))
+                .collect::<Result<Vec<_>>>()?;
+            if json {
+                println!("{}", json_array(&tasks));
+            }
+            for (i, t) in tasks.iter().enumerate().filter(|_| !json) {
                 if i > 0 {
                     println!();
                 }
-                p.show(&db.require(id)?);
+                p.show(t);
+            }
+        }
+        Cmd::Undo => {
+            let reverted = db.undo()?;
+            if reverted.is_empty() {
+                println!("{}", p.paint(mocha::OVERLAY0, &undo_summary(&reverted)));
+            }
+            for r in reverted {
+                match r {
+                    Reverted::Restored(id) => println!(
+                        "{} {}",
+                        p.paint(mocha::BLUE, "restored"),
+                        p.task(&db.require(id)?)
+                    ),
+                    Reverted::Removed(id) => {
+                        println!("{} #{id}", p.paint(mocha::RED, "removed"))
+                    }
+                }
             }
         }
         Cmd::Del { ids } => {
@@ -204,11 +251,14 @@ fn main() -> Result<()> {
 }
 
 fn tui() -> Result<()> {
-    let app = app::App::new(Db::open()?)?;
+    let mut app = app::App::new(Db::open()?)?;
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
     let res = app.run(&mut terminal);
     ratatui::restore();
+    // Close the DB (SQLite checkpoints the WAL, ~2ms) only after the shell
+    // screen is back, so quitting looks instant.
+    drop(app);
     res
 }
 
@@ -388,6 +438,56 @@ impl Painter {
     }
 }
 
+/// Tasks as a JSON array, one object per line. Timestamps are UTC (RFC 3339),
+/// `due` a local date, `due_in` days from today (negative when overdue).
+fn json_array(tasks: &[Task]) -> String {
+    if tasks.is_empty() {
+        return "[]".into();
+    }
+    let items: Vec<String> = tasks
+        .iter()
+        .map(|t| format!("  {}", task_json(t)))
+        .collect();
+    format!("[\n{}\n]", items.join(",\n"))
+}
+
+fn task_json(t: &Task) -> String {
+    let opt_str = |o: &Option<String>| o.as_deref().map_or("null".into(), json_str);
+    let utc = |s: &str| json_str(&format!("{}Z", s.replacen(' ', "T", 1)));
+    format!(
+        r#"{{"id":{},"title":{},"project":{},"priority":{},"done":{},"due":{},"due_in":{},"notes":{},"created_at":{},"updated_at":{}}}"#,
+        t.id,
+        json_str(&t.title),
+        json_str(&t.project),
+        t.priority,
+        t.done,
+        opt_str(&t.due),
+        t.due_in.map_or("null".into(), |n| n.to_string()),
+        json_str(&t.notes),
+        utc(&t.created_at),
+        utc(&t.updated_at),
+    )
+}
+
+/// JSON string literal (RFC 8259 escaping).
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 // `rtask` is both the binary and a function here, so call the binary via `command`.
 const ZSH_INIT: &str = r#"# rtask shell integration: add `eval "$(rtask init zsh)"` to ~/.zshrc
 rtask() {
@@ -403,11 +503,29 @@ ta() { command rtask add "$@"; }     # ta Fix deploy '#work' -P 1 -d fri
 tm() { command rtask mod "$@"; }     # tm 12 --title "New title" -d +3d
 tl() { command rtask list "$@"; }    # tl --all -p work
 tn() { command rtask note "$@"; }    # tn 12
+tu() { command rtask undo; }         # undo the last change
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_escapes_and_shapes() {
+        assert_eq!(json_str("a\"b\\c\nd\u{1}é"), r#""a\"b\\c\nd\u0001é""#);
+        let db = Db::open_at(std::path::Path::new(":memory:")).unwrap();
+        let id = db
+            .add("t \"q\"", "work", 1, "line1\nline2", Some("2030-01-02"))
+            .unwrap();
+        let j = task_json(&db.require(id).unwrap());
+        assert!(j.starts_with(r#"{"id":1,"title":"t \"q\"","project":"work","priority":1,"done":false,"due":"2030-01-02","due_in":"#), "{j}");
+        assert!(j.contains(r#""notes":"line1\nline2""#), "{j}");
+        assert!(
+            j.contains(r#""created_at":"20"#) && j.contains(r#"Z","updated_at""#),
+            "{j}"
+        );
+        assert_eq!(json_array(&[]), "[]");
+    }
 
     #[test]
     fn cell_pads_and_truncates() {

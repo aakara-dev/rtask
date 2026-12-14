@@ -9,7 +9,7 @@ use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::DefaultTerminal;
 use ratatui::widgets::ListState;
 
-use crate::db::{Changes, Db, Filter, Task, parse_quick_add};
+use crate::db::{Changes, Db, Filter, Reverted, Task, parse_quick_add, undo_summary};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,11 +21,6 @@ pub enum Mode {
     ConfirmDelete,
     Projects,
     Help,
-}
-
-enum Undo {
-    Deleted(Box<Task>),
-    Toggled(i64),
 }
 
 pub const MODIFY_FIELDS: [&str; 4] = ["Title", "Project", "Priority", "Due"];
@@ -51,7 +46,6 @@ pub struct App {
     /// Inner height of the task list, set by the renderer, used for Ctrl-d/u.
     pub list_height: usize,
     pending_d: bool,
-    undo: Vec<Undo>,
     quit: bool,
 }
 
@@ -74,7 +68,6 @@ impl App {
             status: None,
             list_height: 10,
             pending_d: false,
-            undo: Vec::new(),
             quit: false,
         };
         app.reload()?;
@@ -154,9 +147,9 @@ impl App {
             .select(Some((cur + delta).clamp(0, max) as usize));
     }
 
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
-            terminal.draw(|f| ui::draw(f, &mut self))?;
+            terminal.draw(|f| ui::draw(f, self))?;
             if let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
                 && let Err(e) = self.on_key(key, terminal)
@@ -173,6 +166,8 @@ impl App {
             return Ok(());
         }
         self.status = None;
+        // Each keypress is one undo step.
+        self.db.end_batch();
         match self.mode {
             Mode::Normal => self.on_normal(key, terminal)?,
             Mode::Search => self.on_search(key),
@@ -222,7 +217,6 @@ impl App {
             KeyCode::Char(' ') | KeyCode::Enter => {
                 if let Some(id) = self.selected_id() {
                     let done = self.db.toggle_done(id)?;
-                    self.undo.push(Undo::Toggled(id));
                     self.reload()?;
                     self.status = Some(if done { "completed" } else { "reopened" }.into());
                 }
@@ -341,25 +335,18 @@ impl App {
         }
     }
 
+    /// Reverts the last change, made here or by the CLI (the log is shared).
     fn undo(&mut self) -> Result<()> {
-        match self.undo.pop() {
-            None => self.status = Some("nothing to undo".into()),
-            Some(Undo::Deleted(t)) => {
-                self.db.restore(&t)?;
-                self.reload()?;
-                self.select_id(t.id);
-                self.status = Some(format!("restored #{}", t.id));
-            }
-            Some(Undo::Toggled(id)) => {
-                // The task may have been deleted since; ignore that case.
-                if self.db.get(id)?.is_some() {
-                    self.db.toggle_done(id)?;
-                    self.reload()?;
-                    self.select_id(id);
-                    self.status = Some(format!("undid toggle on #{id}"));
-                }
-            }
+        let reverted = self.db.undo()?;
+        self.reload()?;
+        if let Some(Reverted::Restored(id)) = reverted.first() {
+            self.select_id(*id);
         }
+        self.status = Some(if reverted.is_empty() {
+            undo_summary(&reverted)
+        } else {
+            format!("undo: {}", undo_summary(&reverted))
+        });
         Ok(())
     }
 
@@ -483,8 +470,7 @@ impl App {
                 self.mode = Mode::Normal;
                 if let Some(id) = self.selected_id() {
                     let t = self.db.delete(id)?;
-                    self.status = Some(format!("deleted #{id} (u to undo)"));
-                    self.undo.push(Undo::Deleted(Box::new(t)));
+                    self.status = Some(format!("deleted #{} (u to undo)", t.id));
                     self.reload()?;
                 }
             }
@@ -566,6 +552,45 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.on_projects(KeyEvent::from(code));
+    }
+
+    #[test]
+    fn tui_undo_reverts_one_action_at_a_time() {
+        let db = Db::open_at(Path::new(":memory:")).unwrap();
+        let mut app = App::new(db).unwrap();
+        let typed = |app: &mut App, text: &str| {
+            app.db.end_batch(); // what on_key does per keypress
+            app.mode = Mode::Add;
+            for c in text.chars() {
+                app.on_add(KeyEvent::from(KeyCode::Char(c))).unwrap();
+            }
+            app.on_add(KeyEvent::from(KeyCode::Enter)).unwrap();
+        };
+        typed(&mut app, "first #work !1");
+        typed(&mut app, "second");
+        assert_eq!(app.tasks.len(), 2);
+
+        // Modify the first task's title through the dialog.
+        app.db.end_batch();
+        let id = app.tasks.iter().find(|t| t.title == "first").unwrap().id;
+        app.select_id(id);
+        app.modify = ["changed".into(), "work".into(), "1".into(), String::new()];
+        app.on_modify(KeyEvent::from(KeyCode::Enter)).unwrap();
+        assert_eq!(app.db.require(id).unwrap().title, "changed");
+
+        app.db.end_batch();
+        app.undo().unwrap();
+        assert_eq!(app.db.require(id).unwrap().title, "first");
+        assert_eq!(
+            app.status.as_deref(),
+            Some(format!("undo: restored #{id}").as_str())
+        );
+        app.undo().unwrap();
+        assert_eq!(app.tasks.len(), 1, "second add undone");
+        app.undo().unwrap();
+        app.undo().unwrap();
+        assert!(app.tasks.is_empty());
+        assert_eq!(app.status.as_deref(), Some("nothing to undo"));
     }
 
     #[test]

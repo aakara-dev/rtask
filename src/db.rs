@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+/// How many undo groups (one CLI command, or one TUI keypress) to keep.
+const UNDO_KEEP: i64 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -46,8 +49,8 @@ impl Task {
     }
 }
 
-/// Stored columns, in the order `restore` writes them.
-const COLS: &str = "id, title, notes, project, priority, done, created_at, updated_at, due";
+/// Stored columns besides `id`; `undo_log` keeps a copy of each.
+const SNAP: &str = "title, notes, project, priority, done, created_at, updated_at, due";
 /// Stored columns plus local-time and days-until-due helpers for display.
 const SELECT: &str =
     "SELECT id, title, notes, project, priority, done, created_at, updated_at, due,
@@ -83,6 +86,32 @@ impl Changes<'_> {
 
 pub struct Db {
     conn: Connection,
+    /// Undo group that changes made through this handle go into; allocated
+    /// on the first change and cleared by `end_batch`.
+    batch: Cell<Option<i64>>,
+}
+
+/// What `undo` did to one task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reverted {
+    /// The task was added by the undone change, so it was removed.
+    Removed(i64),
+    /// The task was put back as it was before the change.
+    Restored(i64),
+}
+
+/// `restored #3, removed #7`, or `nothing to undo`.
+pub fn undo_summary(r: &[Reverted]) -> String {
+    if r.is_empty() {
+        return "nothing to undo".into();
+    }
+    r.iter()
+        .map(|x| match x {
+            Reverted::Removed(id) => format!("removed #{id}"),
+            Reverted::Restored(id) => format!("restored #{id}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -108,14 +137,13 @@ impl Db {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 2000;",
         )?;
-        // Every command is a short-lived process; checkpointing (and deleting)
-        // the WAL on each close cost ~2ms per exit and ~2ms to recreate it on
-        // the next open. WAL is durable as is, and auto-checkpoint still runs.
-        conn.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )?;
-        let db = Self { conn };
+        // Keep SQLite's default checkpoint-on-close. Skipping it looks faster
+        // at first, but the WAL then outlives each process and every open has
+        // to replay it: after ~1500 writes, commands took ~11ms instead of ~3.
+        let db = Self {
+            conn,
+            batch: Cell::new(None),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -146,6 +174,27 @@ impl Db {
         if v < 2 {
             tx.execute_batch("ALTER TABLE tasks ADD COLUMN due TEXT;")?;
         }
+        if v < 3 {
+            // One row per changed task: its previous state (existed = 1), or
+            // just its id when the change created it (existed = 0).
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS undo_log (
+                    seq        INTEGER PRIMARY KEY,
+                    batch      INTEGER NOT NULL,
+                    task_id    INTEGER NOT NULL,
+                    existed    INTEGER NOT NULL,
+                    title      TEXT,
+                    notes      TEXT,
+                    project    TEXT,
+                    priority   INTEGER,
+                    done       INTEGER,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    due        TEXT
+                );
+                CREATE INDEX IF NOT EXISTS undo_log_batch ON undo_log (batch);",
+            )?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -159,11 +208,102 @@ impl Db {
         notes: &str,
         due: Option<&str>,
     ) -> Result<i64> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO tasks (title, project, priority, notes, due) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![title, project, priority, notes, due],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO undo_log (batch, task_id, existed) VALUES (?1, ?2, 0)",
+            params![self.batch()?, id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Makes the next change start a new undo group. The TUI calls this per
+    /// keypress; a CLI command is one group because it is one process.
+    pub fn end_batch(&self) {
+        self.batch.set(None);
+    }
+
+    fn batch(&self) -> Result<i64> {
+        if let Some(b) = self.batch.get() {
+            return Ok(b);
+        }
+        let b: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(batch), 0) + 1 FROM undo_log",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn
+            .execute("DELETE FROM undo_log WHERE batch <= ?1", [b - UNDO_KEEP])?;
+        self.batch.set(Some(b));
+        Ok(b)
+    }
+
+    /// Saves task `id` as it is now, so `undo` can put it back. Call inside
+    /// the transaction that changes it.
+    fn snapshot(&self, id: i64) -> Result<()> {
+        let n = self.conn.execute(
+            &format!(
+                "INSERT INTO undo_log (batch, task_id, existed, {SNAP})
+                 SELECT ?1, id, 1, {SNAP} FROM tasks WHERE id = ?2"
+            ),
+            params![self.batch()?, id],
+        )?;
+        if n == 0 {
+            bail!("no task with id {id}");
+        }
+        Ok(())
+    }
+
+    /// Reverts the most recent undo group and returns what it did per task.
+    pub fn undo(&self) -> Result<Vec<Reverted>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(b): Option<i64> =
+            tx.query_row("SELECT MAX(batch) FROM undo_log", [], |r| r.get(0))?
+        else {
+            return Ok(Vec::new());
+        };
+        let rows: Vec<(i64, i64, bool)> = tx
+            .prepare(
+                "SELECT seq, task_id, existed FROM undo_log WHERE batch = ?1 ORDER BY seq DESC",
+            )?
+            .query_map([b], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // Newest first, so a task changed twice ends at its oldest state.
+        for &(seq, task_id, existed) in &rows {
+            if existed {
+                tx.execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO tasks (id, {SNAP})
+                         SELECT task_id, {SNAP} FROM undo_log WHERE seq = ?1"
+                    ),
+                    [seq],
+                )?;
+            } else {
+                tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id])?;
+            }
+        }
+        tx.execute("DELETE FROM undo_log WHERE batch = ?1", [b])?;
+        tx.commit()?;
+        self.batch.set(None);
+        // One entry per task, oldest change first.
+        let mut out: Vec<Reverted> = Vec::new();
+        for &(_, id, existed) in rows.iter().rev() {
+            if out.iter().all(|r| match r {
+                Reverted::Removed(x) | Reverted::Restored(x) => *x != id,
+            }) {
+                out.push(if existed {
+                    Reverted::Restored(id)
+                } else {
+                    Reverted::Removed(id)
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn list(&self, f: &Filter) -> Result<Vec<Task>> {
@@ -188,39 +328,39 @@ impl Db {
 
     /// Flips completion and returns the new state.
     pub fn toggle_done(&self, id: i64) -> Result<bool> {
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        self.snapshot(id)?;
+        tx.execute(
             "UPDATE tasks SET done = 1 - done, updated_at = datetime('now') WHERE id = ?1",
             [id],
         )?;
-        if n == 0 {
-            return Err(anyhow!("no task with id {id}"));
-        }
+        tx.commit()?;
         Ok(self.require(id)?.done)
+    }
+
+    /// Marks a task done or not done. Returns false, and changes nothing,
+    /// when it already was.
+    pub fn set_done(&self, id: i64, done: bool) -> Result<bool> {
+        if self.require(id)?.done == done {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        self.snapshot(id)?;
+        tx.execute(
+            "UPDATE tasks SET done = ?2, updated_at = datetime('now') WHERE id = ?1",
+            params![id, done],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn delete(&self, id: i64) -> Result<Task> {
         let t = self.require(id)?;
-        self.conn.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.snapshot(id)?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(t)
-    }
-
-    /// Re-inserts a deleted task with its original id (undo).
-    pub fn restore(&self, t: &Task) -> Result<()> {
-        self.conn.execute(
-            &format!("INSERT INTO tasks ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
-            params![
-                t.id,
-                t.title,
-                t.notes,
-                t.project,
-                t.priority,
-                t.done,
-                t.created_at,
-                t.updated_at,
-                t.due
-            ],
-        )?;
-        Ok(())
     }
 
     pub fn update(&self, id: i64, c: &Changes) -> Result<()> {
@@ -228,7 +368,9 @@ impl Db {
             Some(d) => (true, d.as_deref()),
             None => (false, None),
         };
-        let n = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        self.snapshot(id)?;
+        let n = tx.execute(
             "UPDATE tasks SET
                 title    = COALESCE(?2, title),
                 project  = COALESCE(?3, project),
@@ -241,14 +383,18 @@ impl Db {
         if n == 0 {
             return Err(anyhow!("no task with id {id}"));
         }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_notes(&self, id: i64, notes: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        self.snapshot(id)?;
+        tx.execute(
             "UPDATE tasks SET notes = ?2, updated_at = datetime('now') WHERE id = ?1",
             params![id, notes],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -481,11 +627,75 @@ mod tests {
         );
         assert!(!db.toggle_done(id).unwrap());
 
-        let t = db.delete(id).unwrap();
+        assert_eq!(db.delete(id).unwrap().id, id);
         assert!(db.get(id).unwrap().is_none());
-        db.restore(&t).unwrap();
-        assert_eq!(db.get(id).unwrap().unwrap(), t);
         assert!(db.delete(999).is_err());
+    }
+
+    #[test]
+    fn undo_reverts_each_group() {
+        let db = mem();
+        assert!(db.undo().unwrap().is_empty());
+
+        // Group 1: add.
+        let id = db.add("t", "inbox", 2, "", None).unwrap();
+        let original = db.require(id).unwrap();
+        // Group 2: modify, notes, done (one CLI command or keypress each in
+        // real use; grouped here to check multi-step rollback).
+        db.end_batch();
+        db.update(
+            id,
+            &Changes {
+                title: Some("renamed"),
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.set_notes(id, "note").unwrap();
+        assert!(db.set_done(id, true).unwrap());
+        assert!(!db.set_done(id, true).unwrap(), "already done: no-op");
+        // Group 3: delete.
+        db.end_batch();
+        db.delete(id).unwrap();
+
+        assert_eq!(db.undo().unwrap(), vec![Reverted::Restored(id)]);
+        let t = db.require(id).unwrap();
+        assert_eq!(
+            (t.title.as_str(), t.done, t.notes.as_str()),
+            ("renamed", true, "note")
+        );
+
+        assert_eq!(db.undo().unwrap(), vec![Reverted::Restored(id)]);
+        assert_eq!(
+            db.require(id).unwrap(),
+            original,
+            "back to the state after add"
+        );
+
+        assert_eq!(db.undo().unwrap(), vec![Reverted::Removed(id)]);
+        assert!(db.get(id).unwrap().is_none());
+        assert!(db.undo().unwrap().is_empty());
+
+        // A failed change leaves nothing to undo.
+        assert!(db.set_notes(999, "x").is_err());
+        assert!(db.undo().unwrap().is_empty());
+    }
+
+    #[test]
+    fn undo_log_is_capped() {
+        let db = mem();
+        for _ in 0..UNDO_KEEP + 10 {
+            db.end_batch();
+            db.add("t", "inbox", 2, "", None).unwrap();
+        }
+        let groups: i64 = db
+            .conn
+            .query_row("SELECT COUNT(DISTINCT batch) FROM undo_log", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(groups, UNDO_KEEP);
     }
 
     #[test]
