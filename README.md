@@ -20,11 +20,25 @@ added 1 󰄱  Fix deploy  #work   in 4d
 
 ## Install on a new machine
 
-### 1. Prerequisites
+### 1. Install
+
+**Homebrew (macOS and Linux, Apple Silicon or Intel):**
+
+```bash
+brew install aakara-dev/tap/rtask
+rtask --version                        # expected: rtask 0.2.0
+```
+
+That's the whole install: one prebuilt binary, nothing else needed. Upgrade
+later with `brew upgrade rtask`. Without Homebrew, download the archive for your
+platform from the [releases page](https://github.com/aakara-dev/rtask/releases)
+and put `rtask` anywhere on your `PATH`.
+
+**From source** (to hack on it):
 
 | Need | Why | Check |
 |---|---|---|
-| Rust 1.85+ (edition 2024) | builds the binary | `rustc --version` |
+| Rust 1.89+ (edition 2024) | builds the binary | `rustc --version` |
 | A C toolchain | Rust links with the system linker | `cc --version` |
 | A Nerd Font | status and priority icons | glyphs render, not boxes |
 
@@ -38,18 +52,16 @@ sudo apt install build-essential
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-### 2. Build and install
-
 ```bash
-git clone <repo-url> rtask && cd rtask
+git clone https://github.com/aakara-dev/rtask.git && cd rtask
 cargo install --path . --locked        # puts `rtask` in ~/.cargo/bin
-rtask --version                        # expected: rtask 0.1.0
+rtask --version                        # expected: rtask 0.2.0
 ```
 
 Make sure `~/.cargo/bin` is on your `PATH`. Rustup adds it for you; with a
 Homebrew Rust, add `export PATH="$HOME/.cargo/bin:$PATH"` to `~/.zshrc`.
 
-### 3. Shell integration (zsh)
+### 2. Shell integration (zsh)
 
 ```bash
 echo 'eval "$(rtask init zsh)"' >> ~/.zshrc
@@ -68,7 +80,7 @@ This adds:
 | `tn …` | `rtask note …` |
 | `tu` | `rtask undo` |
 
-### 4. Bring your tasks along (optional)
+### 3. Bring your tasks along (optional)
 
 Copy the data folder. `tasks.tsv` holds the tasks; `undo.log` is the undo
 history (optional):
@@ -318,3 +330,23 @@ To try changes without touching your tasks, point `HOME` somewhere else:
 ```bash
 HOME=$(mktemp -d) cargo run -- add test task
 ```
+
+### Releasing
+
+Pushing a version tag builds and publishes the binaries
+(`.github/workflows/release.yml`): clippy and tests run on each platform first,
+and the release stays a draft until all four builds are uploaded.
+
+```bash
+# 1. bump `version` in Cargo.toml, commit, then:
+git tag v0.3.0 && git push origin main v0.3.0
+gh run watch                                   # wait for the release workflow
+
+# 2. point the Homebrew formula at the new archives
+gh release download v0.3.0 -R aakara-dev/rtask -p '*.sha256' -D /tmp/rtask-sums
+cat /tmp/rtask-sums/*.sha256
+```
+
+Update `version` and the four `sha256` values in `Formula/rtask.rb` in
+[aakara-dev/homebrew-tap](https://github.com/aakara-dev/homebrew-tap), push,
+then `brew upgrade rtask`.
