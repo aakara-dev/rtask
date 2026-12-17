@@ -1,6 +1,6 @@
 [package]
 name = "rtask"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # File::lock (1.89) and let-chains (1.88).
 rust-version = "1.89"
@@ -12,6 +12,11 @@ crossterm = "0.29.0"
 dirs = "7.0.0"
 libc = "0.2.191"
 ratatui = "0.30.2"
+# Optional SQLite storage backend (`--features sqlite`); adds ~1.8MB.
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
+
+[features]
+sqlite = ["dep:rusqlite"]
 
 [profile.release]
 opt-level = 3

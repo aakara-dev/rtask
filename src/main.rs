@@ -1,6 +1,7 @@
 mod app;
 mod cal;
 mod db;
+mod store;
 mod ui;
 
 use std::cell::RefCell;
@@ -9,7 +10,7 @@ use std::io::{IsTerminal, Write as _};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::db::{Changes, Db, Filter, Reverted, Task, parse_quick_add, undo_summary};
+use crate::db::{Backend, Changes, Db, Filter, Reverted, Task, parse_quick_add, undo_summary};
 use crate::ui::{icon, mocha};
 
 // CLI output is collected and written once at exit: Rust's stdout flushes
@@ -120,8 +121,18 @@ enum Cmd {
     },
     /// Edit the task's Markdown note in $EDITOR.
     Note { id: i64 },
+    /// Show where tasks are stored, or move them: `storage sqlite`, `storage file`.
+    Storage { to: Option<StorageKind> },
     /// Print shell integration: eval "$(rtask init zsh)"
     Init { shell: Shell },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StorageKind {
+    /// tasks.tsv: plain text, fastest for small lists (default)
+    File,
+    /// tasks.sqlite3: stays fast with large lists (needs the `sqlite` feature)
+    Sqlite,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -144,7 +155,7 @@ fn run() -> Result<()> {
         print!("{ZSH_INIT}");
         return Ok(());
     }
-    let db = Db::open()?;
+    let mut db = Db::open()?;
     let p = Painter::new();
     match cmd {
         Cmd::Add {
@@ -281,6 +292,50 @@ fn run() -> Result<()> {
                 p.paint(mocha::GREEN, msg),
                 p.task(&db.require(id)?)
             );
+        }
+        Cmd::Storage { to: None } => {
+            let n = db
+                .list(&Filter {
+                    include_done: true,
+                    project: None,
+                })?
+                .len();
+            outln!("storage  {}", db.backend());
+            outln!("path     {}", db.data_path().display());
+            outln!("tasks    {n}");
+            if db.backend() == Backend::File && n > db::SQLITE_HINT_AT {
+                outln!(
+                    "{}",
+                    p.paint(
+                        mocha::YELLOW,
+                        &format!(
+                            "over {} tasks: `rtask storage sqlite` keeps commands fast",
+                            db::SQLITE_HINT_AT
+                        )
+                    )
+                );
+            }
+        }
+        Cmd::Storage { to: Some(k) } => {
+            let to = match k {
+                StorageKind::File => Backend::File,
+                StorageKind::Sqlite => Backend::Sqlite,
+            };
+            match db.migrate(to)? {
+                None => outln!("{} {to} storage", p.paint(mocha::OVERLAY1, "already using")),
+                Some(m) => {
+                    outln!(
+                        "{} {} tasks and {} undo steps to {to} storage ({})",
+                        p.paint(mocha::GREEN, "moved"),
+                        m.tasks,
+                        m.undo_steps,
+                        db.data_path().display()
+                    );
+                    for b in m.backups {
+                        outln!("{} {}", p.paint(mocha::OVERLAY1, "kept"), b.display());
+                    }
+                }
+            }
         }
         Cmd::Init { .. } => unreachable!(),
     }

@@ -26,7 +26,7 @@ added 1 󰄱  Fix deploy  #work   in 4d
 
 ```bash
 brew install aakara-dev/tap/rtask
-rtask --version                        # expected: rtask 0.2.0
+rtask --version                        # expected: rtask 0.3.0
 ```
 
 That's the whole install: one prebuilt binary, nothing else needed. Upgrade
@@ -55,7 +55,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```bash
 git clone https://github.com/aakara-dev/rtask.git && cd rtask
 cargo install --path . --locked        # puts `rtask` in ~/.cargo/bin
-rtask --version                        # expected: rtask 0.2.0
+# or, to also get SQLite storage (see Storage; ~1.8MB larger, as in releases):
+cargo install --path . --locked --features sqlite
+rtask --version                        # expected: rtask 0.3.0
 ```
 
 Make sure `~/.cargo/bin` is on your `PATH`. Rustup adds it for you; with a
@@ -82,16 +84,22 @@ This adds:
 
 ### 3. Bring your tasks along (optional)
 
-Copy the data folder. `tasks.tsv` holds the tasks; `undo.log` is the undo
-history (optional):
+Copy the data folder, before running rtask on the new machine (so it doesn't
+ask which storage to use). With the default file storage, `tasks.tsv` holds
+the tasks and `undo.log` the undo history (optional):
 
 ```bash
 ssh newhost 'mkdir -p ~/.local/share/rtask'
-scp ~/.local/share/rtask/{tasks.tsv,undo.log} newhost:~/.local/share/rtask/
+scp ~/.local/share/rtask/{storage,tasks.tsv,undo.log} newhost:~/.local/share/rtask/
 ```
+
+With SQLite storage, copy `storage` and `tasks.sqlite3` instead, with rtask
+closed on both machines.
 
 Copying `tasks.tsv` is also a complete backup, safe to do while rtask is open
 (every save replaces the file in one step, so a copy is never half-written).
+For SQLite, `sqlite3 ~/.local/share/rtask/tasks.sqlite3 ".backup tasks-copy.sqlite3"`
+is safe while rtask is open.
 
 **Coming from an older SQLite version of rtask?** Nothing to do. On first run,
 if `tasks.db` exists and `tasks.tsv` doesn't, rtask imports every task through
@@ -240,7 +248,7 @@ The functions printed by `rtask init zsh` live in the `ZSH_INIT` constant in
 `src/main.rs`. Edit it, then reinstall:
 
 ```bash
-cargo install --path . --locked --force
+cargo install --path . --locked --force    # add --features sqlite if you use it
 exec zsh
 ```
 
@@ -266,12 +274,76 @@ tu() { command rtask undo; }
 
 ## Storage
 
+Tasks live in one of two backends:
+
+| Backend | Files | Best for |
+|---|---|---|
+| `file` (default) | `tasks.tsv`, `undo.log` | up to ~2,000 tasks; plain text you can `grep` and diff |
+| `sqlite` | `tasks.sqlite3` | larger lists: changes stay ~3ms however many tasks there are |
+
+On the first run in a terminal, rtask asks which one to use (Enter picks
+`file`). Without a terminal (scripts, pipes) it picks `file` without asking.
+The choice is saved in `~/.local/share/rtask/storage`. Data from earlier
+versions keeps the file backend, without being asked. SQLite storage needs a
+build with the `sqlite` feature. Release binaries and Homebrew have it;
+a plain `cargo install` doesn't.
+
+### Switching later
+
+```bash
+rtask storage            # current backend, data path, task count
+rtask storage sqlite     # move everything to SQLite
+rtask storage file       # and back
+```
+
+Expected output:
+
+```text
+$ rtask storage sqlite
+moved 2481 tasks and 200 undo steps to sqlite storage (~/.local/share/rtask/tasks.sqlite3)
+kept ~/.local/share/rtask/tasks.tsv.bak
+kept ~/.local/share/rtask/undo.log.bak
+```
+
+A move carries every task, the id counter and the undo history, so
+`rtask undo` keeps working across it. It reads the new copy back and compares
+it with the old one before switching. The old files are renamed to `*.bak`,
+not deleted (a later move back replaces older `.bak` files). Close the TUI
+first: a TUI left open refuses to save afterwards ("storage changed to …;
+restart rtask"), so nothing is lost, but it has to be restarted. Above 2,000
+tasks on the file backend, `rtask storage` suggests the move.
+
+### When SQLite pays off
+
+Whole-command wall time (process start included), mean of 30 runs on an Apple
+Silicon Mac, from `scripts/bench-storage.sh`:
+
+| Tasks | Backend | `list --all --json` | `show` | `mod` | `add` |
+|---:|---|---:|---:|---:|---:|
+| 300 | file | 2.5ms | 2.1ms | 2.5ms | 2.5ms |
+| 300 | sqlite | 3.0ms | 2.5ms | 2.8ms | 2.8ms |
+| 2,000 | file | 4.4ms | 2.4ms | 3.2ms | 3.3ms |
+| 2,000 | sqlite | 5.5ms | 2.5ms | 2.9ms | 2.9ms |
+| 5,000 | file | 7.9ms | 2.9ms | 4.6ms | 4.6ms |
+| 5,000 | sqlite | 10.1ms | 2.5ms | 2.8ms | 2.8ms |
+| 50,000 | file | 59.5ms | 11.1ms | 25.5ms | 25.4ms |
+| 50,000 | sqlite | 84.5ms | 3.1ms | 3.1ms | 3.1ms |
+
+The file backend reads, and for a change rewrites, every task, so its cost
+grows with the list. SQLite touches only the rows involved. Listing *every*
+task stays faster with the file backend, because both then read everything.
+Run the script on your own machine with `scripts/bench-storage.sh [sizes…]`
+(needs `hyperfine` and `jq`).
+
+### File backend
+
 ```text
 ~/.local/share/rtask/
+  storage     which backend holds the tasks: file or sqlite
   tasks.tsv   all tasks: a header line, then one task per line
   undo.log    previous states of changed tasks, newest last (last ~200 steps)
   lock        empty; held while a change is written, so the TUI and the CLI
-              can run at once
+              can run at once (and while `rtask storage` moves data)
 ```
 
 `tasks.tsv` is plain text, so `grep`, `diff` and git work on it. Each line
@@ -289,8 +361,17 @@ changes.
 
 Each change is written to a temporary file, flushed to disk with `fsync`, then
 renamed over `tasks.tsv`. A crash leaves either the old file or the new one,
-never a mix. That is the same durability SQLite gave with its default
+never a mix. That is the same durability SQLite gives with its default
 settings.
+
+### SQLite backend
+
+`tasks.sqlite3` holds the tables `tasks` (timestamps as Unix seconds, as in
+`tasks.tsv`), `undo_log` (last ~200 steps) and `meta` (the next id and undo
+step). It runs in WAL mode, so the TUI and the CLI can read and write at the
+same time. To look inside, run
+`sqlite3 ~/.local/share/rtask/tasks.sqlite3 'SELECT * FROM tasks'`. Don't add
+`-readonly`: it can't open a WAL database after a clean close.
 
 ---
 
@@ -300,13 +381,17 @@ settings.
 src/main.rs   CLI (clap), table output, zsh integration
 src/app.rs    TUI state and key handling
 src/ui.rs     TUI rendering (ratatui), colours, Markdown preview
-src/db.rs     storage (tasks.tsv, undo.log, locking), due-date parsing, SQLite import
+src/db.rs     Db: picks and dispatches to a backend, migration, due-date parsing
+src/store/    backends: file.rs (tasks.tsv, undo.log, legacy tasks.db import),
+              sqlite.rs (tasks.sqlite3, `sqlite` feature), mod.rs (marker, lock)
+scripts/bench-storage.sh   file vs SQLite timings at several list sizes
 src/cal.rs    dates and local time without a date crate; reads the zone file
 ```
 
 ```bash
 cargo run                       # TUI against your real database
 cargo test                      # unit + render tests (temporary data dirs)
+cargo test --features sqlite    # the same, plus both backends and migration
 TZ=America/New_York cargo test matches_libc   # check local time for a zone
 cargo clippy --all-targets
 cargo build --release           # optimized, LTO, stripped
